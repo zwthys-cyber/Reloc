@@ -18,6 +18,8 @@
 
 **Reloc** 是一款运行在 iPhone 本机的外设级定位模拟应用。应用通过外部代理提供的本地回环（`10.7.0.1`）连接系统的 `com.apple.carkit.service` 服务，完成 Remote Pairing / Lockdown 会话协商、iAP2 链路同步、MFi-v3 鉴权与 NMEA-0183（`$GPGGA` / `$GPRMC`）报文流式下发，使系统以标准外设 GPS 身份接收实时坐标。
 
+此仓库由 [@zwthys-cyber](https://github.com/zwthys-cyber) 维护，源自 [Reukix/Reloc](https://github.com/Reukix/Reloc)。
+
 ---
 
 ## 核心功能
@@ -91,6 +93,10 @@
 ---
 
 ## 从源码构建
+
+### GitHub Actions
+
+在 [Build iOS IPA](https://github.com/zwthys-cyber/Reloc/actions/workflows/build-ios-ipa.yml) 中点击 **Run workflow**。构建完成后，在该次运行的 **Artifacts** 中下载 `Reloc-unsigned-ipa` 并解压得到 `Reloc.ipa`。安装前需使用自己的 Apple 签名，外设鉴权所需的 MFi 凭据请按下文准备。
 
 ### 环境要求
 - macOS + Xcode 15 及以上
