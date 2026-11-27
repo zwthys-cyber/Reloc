@@ -81,6 +81,7 @@ struct MapHUDIconButton: View {
     let systemName: String
     var isActive: Bool = false
     var activeColor: Color = RelocTheme.accent
+    var isLoading = false
     let action: () -> Void
 
     var body: some View {
@@ -88,9 +89,15 @@ struct MapHUDIconButton: View {
             RelocTheme.hapticLight()
             action()
         } label: {
-            Image(systemName: systemName)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(isActive ? .white : .primary)
+            Group {
+                if isLoading {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: systemName)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(isActive ? .white : .primary)
+                }
+            }
                 .frame(width: 42, height: 42)
                 .background(
                     Group {

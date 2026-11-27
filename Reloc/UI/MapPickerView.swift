@@ -5,8 +5,11 @@ import SwiftUI
 struct MapPickerView: View {
     @ObservedObject var viewModel: RelocViewModel
     @ObservedObject private var coreLocation: LiveCoreLocationMonitor
+    @Environment(\.scenePhase) private var scenePhase
     let switchToConfig: () -> Void
 
+    @State private var deviceFocusRequest: UUID?
+    @State private var isWaitingForDeviceFix = false
     @State private var searchText = ""
     @State private var searchResults: [MKMapItem] = []
     @State private var isSearching = false
@@ -56,15 +59,12 @@ struct MapPickerView: View {
         let status = viewModel.coreLocation.authorizationStatus
         guard !viewModel.snapshot.isRunning,
               status == .authorizedAlways || status == .authorizedWhenInUse,
-              let fix, fix.horizontalAccuracy >= 0,
-              fix.isProducedByAccessory != true, fix.isSimulatedBySoftware != true else { return nil }
-        let coordinate = CLLocationCoordinate2D(latitude: fix.latitude, longitude: fix.longitude)
-        guard CLLocationCoordinate2DIsValid(coordinate) else { return nil }
-        return viewModel.toMapCoordinate(coordinate)
+              let fix, fix.isDeviceFix else { return nil }
+        return viewModel.toMapCoordinate(fix.coordinate)
     }
 
     var body: some View {
-        let deviceCoordinate = Self.deviceMapCoordinate(for: coreLocation.latest, viewModel: viewModel)
+        let deviceCoordinate = Self.deviceMapCoordinate(for: coreLocation.latestDeviceFix, viewModel: viewModel)
         ZStack(alignment: .top) {
             if viewModel.mapSource.isPureWGS84 {
                 WebMercatorMapView(
@@ -77,6 +77,7 @@ struct MapPickerView: View {
                     onTapCoordinate: { coord in
                         handleMapTap(coord)
                     },
+                    onMapInteraction: cancelDeviceFocus,
                     onRegionChange: { region in
                         visibleMapRegion = region
                     }
@@ -93,6 +94,7 @@ struct MapPickerView: View {
                     onTapCoordinate: { coord in
                         handleMapTap(coord)
                     },
+                    onMapInteraction: cancelDeviceFocus,
                     onRegionChange: { region in
                         visibleMapRegion = region
                     }
@@ -131,11 +133,21 @@ struct MapPickerView: View {
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .toolbarBackground(.hidden, for: .tabBar)
+        .task(id: scenePhase) {
+            let status = coreLocation.authorizationStatus
+            guard scenePhase == .active,
+                  !viewModel.snapshot.isRunning, !viewModel.isRestoringRealLocation,
+                  status == .authorizedAlways || status == .authorizedWhenInUse,
+                  recentDeviceFix(maxAge: 15) == nil else { return }
+            coreLocation.requestOneShot(accuracy: kCLLocationAccuracyNearestTenMeters)
+        }
+        .onDisappear(perform: cancelDeviceFocus)
         .onChange(of: searchText) { _, newValue in
             handleSearchTextChange(newValue)
         }
         .onChange(of: isSearchFocused) { _, focused in
             if focused {
+                cancelDeviceFocus()
                 let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty, searchCompleter.suggestions.isEmpty, searchResults.isEmpty {
                     handleSearchTextChange(trimmed)
@@ -144,12 +156,12 @@ struct MapPickerView: View {
         }
         .sheet(isPresented: $showManualCoordinate) {
             ManualCoordinateSheet(viewModel: viewModel) { coord in
-                cameraTarget = coord
+                moveCamera(to: coord)
             }
         }
         .sheet(isPresented: $showPlacesSheet) {
             PlacesSheet(viewModel: viewModel) { coord in
-                cameraTarget = coord
+                moveCamera(to: coord)
             }
         }
         .confirmationDialog("停止定位并恢复真实位置？", isPresented: $showStopConfirm, titleVisibility: .visible) {
@@ -328,24 +340,74 @@ struct MapPickerView: View {
             }
             .tint(.primary)
 
-            MapHUDIconButton(systemName: viewModel.snapshot.isRunning ? "scope" : "location.fill") {
-                if viewModel.snapshot.isRunning {
-                    coreLocation.requestOneShot()
-                    cameraTarget = viewModel.pendingMapCoordinate ?? viewModel.activeMapCoordinate
-                } else if let fix = coreLocation.latest,
-                          abs(fix.timestamp.timeIntervalSinceNow) < 15,
-                          let coordinate = Self.deviceMapCoordinate(for: fix, viewModel: viewModel) {
-                    cameraTarget = coordinate
-                } else {
-                    let camera = $cameraTarget
-                    coreLocation.requestOneShot { [weak viewModel] fix in
-                        guard let viewModel,
-                              let coordinate = Self.deviceMapCoordinate(for: fix, viewModel: viewModel) else { return }
-                        camera.wrappedValue = coordinate
-                    }
+            MapHUDIconButton(
+                systemName: viewModel.snapshot.isRunning ? "scope" : "location.fill",
+                isLoading: !viewModel.snapshot.isRunning && isWaitingForDeviceFix,
+                action: focusOnLocation
+            )
+            .accessibilityLabel(viewModel.snapshot.isRunning
+                ? "回到目标位置"
+                : (isWaitingForDeviceFix ? "正在获取我的位置" : "回到我的位置"))
+        }
+    }
+
+    private func recentDeviceFix(maxAge: TimeInterval) -> LiveLocationTelemetry? {
+        guard let fix = coreLocation.latestDeviceFix,
+              abs(fix.timestamp.timeIntervalSinceNow) < maxAge,
+              coreLocation.isReducedAccuracy || fix.horizontalAccuracy <= 100 else { return nil }
+        return fix
+    }
+
+    private func cancelDeviceFocus() {
+        deviceFocusRequest = nil
+        isWaitingForDeviceFix = false
+    }
+
+    private func moveCamera(to coordinate: CLLocationCoordinate2D) {
+        cancelDeviceFocus()
+        cameraTarget = coordinate
+    }
+
+    private func focusOnLocation() {
+        if viewModel.snapshot.isRunning {
+            coreLocation.requestOneShot()
+            moveCamera(to: viewModel.pendingMapCoordinate ?? viewModel.activeMapCoordinate)
+            return
+        }
+
+        let cachedFix = recentDeviceFix(maxAge: 60)
+        let cachedCoordinate = Self.deviceMapCoordinate(for: cachedFix, viewModel: viewModel)
+        if let cachedCoordinate {
+            moveCamera(to: cachedCoordinate)
+        }
+
+        let requestID = UUID()
+        deviceFocusRequest = requestID
+        isWaitingForDeviceFix = cachedCoordinate == nil
+        let currentRequest = $deviceFocusRequest
+        let waiting = $isWaitingForDeviceFix
+        let camera = $cameraTarget
+        coreLocation.requestOneShot(accuracy: kCLLocationAccuracyNearestTenMeters) { [weak viewModel] fix in
+            guard currentRequest.wrappedValue == requestID else { return }
+            currentRequest.wrappedValue = nil
+            waiting.wrappedValue = false
+            guard let viewModel, !viewModel.snapshot.isRunning else { return }
+            guard let fix, let coordinate = Self.deviceMapCoordinate(for: fix, viewModel: viewModel) else {
+                if cachedCoordinate == nil && !viewModel.isRestoringRealLocation {
+                    let status = viewModel.coreLocation.authorizationStatus
+                    viewModel.alertMessage = status == .denied || status == .restricted
+                        ? "请在系统设置中允许 Reloc 访问定位。"
+                        : "暂时无法获取本机位置，请稍后重试。"
                 }
+                return
             }
-            .accessibilityLabel(viewModel.snapshot.isRunning ? "回到目标位置" : "回到我的位置")
+            if let cachedFix, cachedCoordinate != nil {
+                guard fix.timestamp > cachedFix.timestamp else { return }
+                let distance = CLLocation(latitude: fix.latitude, longitude: fix.longitude)
+                    .distance(from: CLLocation(latitude: cachedFix.latitude, longitude: cachedFix.longitude))
+                guard distance >= 20 else { return }
+            }
+            camera.wrappedValue = coordinate
         }
     }
 
@@ -527,7 +589,7 @@ struct MapPickerView: View {
             Button("恢复") {
                 RelocTheme.hapticMedium()
                 viewModel.resumeInterruptedSession()
-                cameraTarget = viewModel.activeMapCoordinate
+                moveCamera(to: viewModel.activeMapCoordinate)
             }
             .font(.caption.weight(.bold))
             .padding(.horizontal, 12)
@@ -870,6 +932,7 @@ struct MapPickerView: View {
     // MARK: - Search Action
 
     private func handleMapTap(_ coord: CLLocationCoordinate2D) {
+        cancelDeviceFocus()
         if isSearchFocused || hasSearchDropdown {
             dismissSearchOverlay()
             return
@@ -965,7 +1028,7 @@ struct MapPickerView: View {
         searchCompleter.clear()
         let coord = item.placemark.coordinate
         viewModel.selectSearchResultCoordinate(coord, name: item.name, address: item.placemark.title)
-        cameraTarget = viewModel.pendingMapCoordinate ?? viewModel.activeMapCoordinate
+        moveCamera(to: viewModel.pendingMapCoordinate ?? viewModel.activeMapCoordinate)
         searchResults = []
         searchText = ""
     }
@@ -1017,7 +1080,7 @@ struct MapPickerView: View {
 
         if let coord = parseCoordinatePair(trimmed) {
             viewModel.selectWGSLocation(TargetLocation(latitude: coord.lat, longitude: coord.lon, altitude: viewModel.targetLocation.altitude))
-            cameraTarget = viewModel.pendingMapCoordinate ?? viewModel.activeMapCoordinate
+            moveCamera(to: viewModel.pendingMapCoordinate ?? viewModel.activeMapCoordinate)
             searchResults = []
             searchText = ""
             return
@@ -1211,10 +1274,11 @@ private struct InteractiveMKMapView: UIViewRepresentable {
     let mapStyle: MapDisplayStyle
     @Binding var cameraTarget: CLLocationCoordinate2D?
     let onTapCoordinate: (CLLocationCoordinate2D) -> Void
+    let onMapInteraction: () -> Void
     var onRegionChange: ((MKCoordinateRegion) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onTapCoordinate: onTapCoordinate, onRegionChange: onRegionChange)
+        Coordinator(onTapCoordinate: onTapCoordinate, onMapInteraction: onMapInteraction, onRegionChange: onRegionChange)
     }
 
     func makeUIView(context: Context) -> MKMapView {
@@ -1225,6 +1289,17 @@ private struct InteractiveMKMapView: UIViewRepresentable {
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         mapView.addGestureRecognizer(tap)
+
+        let interactionAction = #selector(Coordinator.observeMapInteraction(_:))
+        let gestures: [UIGestureRecognizer] = [
+            UIPanGestureRecognizer(target: context.coordinator, action: interactionAction),
+            UIPinchGestureRecognizer(target: context.coordinator, action: interactionAction)
+        ]
+        for gesture in gestures {
+            gesture.delegate = context.coordinator
+            gesture.cancelsTouchesInView = false
+            mapView.addGestureRecognizer(gesture)
+        }
 
         applyMapStyle(to: mapView)
 
@@ -1249,6 +1324,7 @@ private struct InteractiveMKMapView: UIViewRepresentable {
 
     func updateUIView(_ uiView: MKMapView, context: Context) {
         context.coordinator.onTapCoordinate = onTapCoordinate
+        context.coordinator.onMapInteraction = onMapInteraction
         context.coordinator.onRegionChange = onRegionChange
         context.coordinator.isSessionRunning = isSessionRunning
 
@@ -1303,7 +1379,9 @@ private struct InteractiveMKMapView: UIViewRepresentable {
             )
             uiView.setRegion(region, animated: true)
             DispatchQueue.main.async {
-                cameraTarget = nil
+                if cameraTarget?.latitude == target.latitude && cameraTarget?.longitude == target.longitude {
+                    cameraTarget = nil
+                }
             }
         }
     }
@@ -1325,8 +1403,9 @@ private struct InteractiveMKMapView: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, MKMapViewDelegate {
+    final class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
         var onTapCoordinate: (CLLocationCoordinate2D) -> Void
+        var onMapInteraction: () -> Void
         var onRegionChange: ((MKCoordinateRegion) -> Void)?
         var isSessionRunning = false
         var activeAnnotation: TaggedAnnotation?
@@ -1335,10 +1414,23 @@ private struct InteractiveMKMapView: UIViewRepresentable {
 
         init(
             onTapCoordinate: @escaping (CLLocationCoordinate2D) -> Void,
+            onMapInteraction: @escaping () -> Void,
             onRegionChange: ((MKCoordinateRegion) -> Void)?
         ) {
             self.onTapCoordinate = onTapCoordinate
+            self.onMapInteraction = onMapInteraction
             self.onRegionChange = onRegionChange
+        }
+
+        @objc func observeMapInteraction(_ gesture: UIGestureRecognizer) {
+            if gesture.state == .began { onMapInteraction() }
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
         }
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {

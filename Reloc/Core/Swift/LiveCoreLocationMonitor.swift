@@ -9,6 +9,25 @@ public struct LiveLocationTelemetry: Equatable, Sendable {
     public let isSimulatedBySoftware: Bool?
     public let isProducedByAccessory: Bool?
     public let timestamp: Date
+
+    var coordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+
+    var isDeviceFix: Bool {
+        horizontalAccuracy >= 0 && CLLocationCoordinate2DIsValid(coordinate)
+            && isSimulatedBySoftware != true && isProducedByAccessory != true
+    }
+
+    fileprivate init(location: CLLocation) {
+        latitude = location.coordinate.latitude
+        longitude = location.coordinate.longitude
+        altitude = location.altitude
+        horizontalAccuracy = location.horizontalAccuracy
+        isSimulatedBySoftware = location.sourceInformation?.isSimulatedBySoftware
+        isProducedByAccessory = location.sourceInformation?.isProducedByAccessory
+        timestamp = location.timestamp
+    }
 }
 
 /// Lightweight CoreLocation observer used for "fly to current location" and live
@@ -20,8 +39,20 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
     @Published public private(set) var authorizationStatus: CLAuthorizationStatus = .notDetermined
     @Published public private(set) var accuracyAuthorization: CLAccuracyAuthorization = .fullAccuracy
 
+    private enum OneShotRequest {
+        case awaitingAuthorization(CLLocationAccuracy)
+        case receivingFix
+    }
+
     private let manager = CLLocationManager()
+    private var lastObservedDeviceFix: LiveLocationTelemetry?
+    private var oneShotRequest: OneShotRequest?
     private var oneShotCompletion: ((LiveLocationTelemetry?) -> Void)?
+
+    var latestDeviceFix: LiveLocationTelemetry? {
+        let systemFix = manager.location.map(LiveLocationTelemetry.init(location:))
+        return [lastObservedDeviceFix, systemFix].compactMap { $0 }.filter(\.isDeviceFix).max { $0.timestamp < $1.timestamp }
+    }
 
     public var isReducedAccuracy: Bool {
         (authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse)
@@ -40,6 +71,7 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
     }
 
     public func requestAndStart() {
+        finishOneShot(with: nil)
         authorizationStatus = manager.authorizationStatus
         accuracyAuthorization = manager.accuracyAuthorization
         if manager.authorizationStatus == .notDetermined {
@@ -78,23 +110,37 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
         }
     }
 
-    public func requestOneShot(completion: ((LiveLocationTelemetry?) -> Void)? = nil) {
+    public func requestOneShot(
+        accuracy: CLLocationAccuracy = kCLLocationAccuracyBestForNavigation,
+        completion: ((LiveLocationTelemetry?) -> Void)? = nil
+    ) {
         let status = manager.authorizationStatus
         authorizationStatus = status
         accuracyAuthorization = manager.accuracyAuthorization
-        oneShotCompletion = completion
+        if let completion { oneShotCompletion = completion }
         switch status {
         case .notDetermined:
+            guard oneShotRequest == nil else { return }
+            oneShotRequest = .awaitingAuthorization(accuracy)
             manager.requestWhenInUseAuthorization()
         case .authorizedAlways, .authorizedWhenInUse:
-            manager.requestLocation()
+            startOneShot(accuracy: accuracy)
         default:
             finishOneShot(with: nil)
         }
     }
 
+    private func startOneShot(accuracy: CLLocationAccuracy) {
+        if case .receivingFix? = oneShotRequest { return }
+        oneShotRequest = .receivingFix
+        guard !isMonitoring else { return }
+        manager.desiredAccuracy = accuracy
+        manager.requestLocation()
+    }
+
     private func finishOneShot(with fix: LiveLocationTelemetry?) {
         let completion = oneShotCompletion
+        oneShotRequest = nil
         oneShotCompletion = nil
         completion?(fix)
     }
@@ -102,21 +148,22 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
     public func stop() {
         manager.stopUpdatingLocation()
         isMonitoring = false
+        finishOneShot(with: nil)
     }
 
     public nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
         let accuracy = manager.accuracyAuthorization
         Task { @MainActor in
-            let wasWaitingForAuthorization = self.authorizationStatus == .notDetermined && self.oneShotCompletion != nil
             self.authorizationStatus = status
             self.accuracyAuthorization = accuracy
             switch status {
             case .authorizedAlways, .authorizedWhenInUse:
                 if self.isMonitoring {
                     self.manager.startUpdatingLocation()
-                } else if wasWaitingForAuthorization {
-                    self.manager.requestLocation()
+                }
+                if case let .awaitingAuthorization(accuracy)? = self.oneShotRequest {
+                    self.startOneShot(accuracy: accuracy)
                 }
             case .denied, .restricted:
                 self.finishOneShot(with: nil)
@@ -128,16 +175,11 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
 
     public nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let loc = locations.last else { return }
-        let snap = LiveLocationTelemetry(
-            latitude: loc.coordinate.latitude,
-            longitude: loc.coordinate.longitude,
-            altitude: loc.altitude,
-            horizontalAccuracy: loc.horizontalAccuracy,
-            isSimulatedBySoftware: loc.sourceInformation?.isSimulatedBySoftware,
-            isProducedByAccessory: loc.sourceInformation?.isProducedByAccessory,
-            timestamp: loc.timestamp
-        )
+        let snap = LiveLocationTelemetry(location: loc)
         Task { @MainActor in
+            if snap.isDeviceFix, self.lastObservedDeviceFix.map({ $0.timestamp <= snap.timestamp }) ?? true {
+                self.lastObservedDeviceFix = snap
+            }
             self.latest = snap
             self.finishOneShot(with: snap)
         }

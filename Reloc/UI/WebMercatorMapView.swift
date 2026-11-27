@@ -14,11 +14,13 @@ struct WebMercatorMapView: UIViewRepresentable {
     let mapSource: MapSource
     @Binding var cameraTarget: CLLocationCoordinate2D?
     let onTapCoordinate: (CLLocationCoordinate2D) -> Void
+    let onMapInteraction: () -> Void
     var onRegionChange: ((MKCoordinateRegion) -> Void)? = nil
 
     func makeUIView(context: Context) -> WebMercatorCanvasView {
         let view = WebMercatorCanvasView(frame: .zero)
         view.onTapCoordinate = onTapCoordinate
+        view.onMapInteraction = onMapInteraction
         view.onRegionChange = onRegionChange
         view.mapSource = mapSource
         view.setCenter(activeCoordinate, zoom: 15.0, animated: false)
@@ -28,6 +30,7 @@ struct WebMercatorMapView: UIViewRepresentable {
 
     func updateUIView(_ uiView: WebMercatorCanvasView, context: Context) {
         uiView.onTapCoordinate = onTapCoordinate
+        uiView.onMapInteraction = onMapInteraction
         uiView.onRegionChange = onRegionChange
         if uiView.mapSource != mapSource {
             uiView.mapSource = mapSource
@@ -38,7 +41,9 @@ struct WebMercatorMapView: UIViewRepresentable {
             let desiredZoom = max(uiView.currentZoom, 14.5)
             uiView.setCenter(target, zoom: desiredZoom, animated: true)
             DispatchQueue.main.async {
-                cameraTarget = nil
+                if cameraTarget?.latitude == target.latitude && cameraTarget?.longitude == target.longitude {
+                    cameraTarget = nil
+                }
             }
         }
     }
@@ -83,6 +88,7 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     var onTapCoordinate: ((CLLocationCoordinate2D) -> Void)?
+    var onMapInteraction: (() -> Void)?
     var onRegionChange: ((MKCoordinateRegion) -> Void)?
     private var hasReportedInitialRegion = false
     var mapSource: MapSource = .globalStreet {
@@ -299,6 +305,7 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
         let worldPixels = 256.0 * pow(2.0, currentZoom)
         switch gesture.state {
         case .began:
+            onMapInteraction?()
             stopDisplayLink()
             panStartCenterNorm = centerNorm
         case .changed:
@@ -328,6 +335,7 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
         let location = gesture.location(in: self)
         switch gesture.state {
         case .began:
+            onMapInteraction?()
             stopDisplayLink()
             pinchStartZoom = currentZoom
             pinchAnchorNorm = normalized(forScreenPoint: location)
@@ -350,6 +358,7 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+        onMapInteraction?()
         let pt = gesture.location(in: self)
         let coord = WebMercatorProjection.toCoordinate(normalized(forScreenPoint: pt))
         setCenter(coord, zoom: min(maxZoom, currentZoom + 1.25), animated: true)
