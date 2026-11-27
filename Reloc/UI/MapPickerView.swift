@@ -4,6 +4,7 @@ import SwiftUI
 
 struct MapPickerView: View {
     @ObservedObject var viewModel: RelocViewModel
+    @ObservedObject private var coreLocation: LiveCoreLocationMonitor
     let switchToConfig: () -> Void
 
     @State private var searchText = ""
@@ -44,16 +45,33 @@ struct MapPickerView: View {
 
     init(viewModel: RelocViewModel, switchToConfig: @escaping () -> Void) {
         self.viewModel = viewModel
+        self.coreLocation = viewModel.coreLocation
         self.switchToConfig = switchToConfig
     }
 
+    private static func deviceMapCoordinate(
+        for fix: LiveLocationTelemetry?,
+        viewModel: RelocViewModel
+    ) -> CLLocationCoordinate2D? {
+        let status = viewModel.coreLocation.authorizationStatus
+        guard !viewModel.snapshot.isRunning,
+              status == .authorizedAlways || status == .authorizedWhenInUse,
+              let fix, fix.horizontalAccuracy >= 0,
+              fix.isProducedByAccessory != true, fix.isSimulatedBySoftware != true else { return nil }
+        let coordinate = CLLocationCoordinate2D(latitude: fix.latitude, longitude: fix.longitude)
+        guard CLLocationCoordinate2DIsValid(coordinate) else { return nil }
+        return viewModel.toMapCoordinate(coordinate)
+    }
+
     var body: some View {
+        let deviceCoordinate = Self.deviceMapCoordinate(for: coreLocation.latest, viewModel: viewModel)
         ZStack(alignment: .top) {
             if viewModel.mapSource.isPureWGS84 {
                 WebMercatorMapView(
                     activeCoordinate: viewModel.activeMapCoordinate,
                     isSessionRunning: viewModel.snapshot.isRunning,
                     pendingCoordinate: viewModel.pendingMapCoordinate,
+                    deviceCoordinate: deviceCoordinate,
                     mapSource: viewModel.mapSource,
                     cameraTarget: $cameraTarget,
                     onTapCoordinate: { coord in
@@ -69,6 +87,7 @@ struct MapPickerView: View {
                     activeCoordinate: viewModel.activeMapCoordinate,
                     isSessionRunning: viewModel.snapshot.isRunning,
                     pendingCoordinate: viewModel.pendingMapCoordinate,
+                    deviceCoordinate: deviceCoordinate,
                     mapStyle: viewModel.mapStyle,
                     cameraTarget: $cameraTarget,
                     onTapCoordinate: { coord in
@@ -310,13 +329,23 @@ struct MapPickerView: View {
             .tint(.primary)
 
             MapHUDIconButton(systemName: viewModel.snapshot.isRunning ? "scope" : "location.fill") {
-                if !viewModel.snapshot.isRunning, let real = viewModel.coreLocation.latest {
-                    cameraTarget = viewModel.toMapCoordinate(CLLocationCoordinate2D(latitude: real.latitude, longitude: real.longitude))
-                } else {
-                    viewModel.coreLocation.requestOneShot()
+                if viewModel.snapshot.isRunning {
+                    coreLocation.requestOneShot()
                     cameraTarget = viewModel.pendingMapCoordinate ?? viewModel.activeMapCoordinate
+                } else if let fix = coreLocation.latest,
+                          abs(fix.timestamp.timeIntervalSinceNow) < 15,
+                          let coordinate = Self.deviceMapCoordinate(for: fix, viewModel: viewModel) {
+                    cameraTarget = coordinate
+                } else {
+                    let camera = $cameraTarget
+                    coreLocation.requestOneShot { [weak viewModel] fix in
+                        guard let viewModel,
+                              let coordinate = Self.deviceMapCoordinate(for: fix, viewModel: viewModel) else { return }
+                        camera.wrappedValue = coordinate
+                    }
                 }
             }
+            .accessibilityLabel(viewModel.snapshot.isRunning ? "回到目标位置" : "回到我的位置")
         }
     }
 
@@ -1178,6 +1207,7 @@ private struct InteractiveMKMapView: UIViewRepresentable {
     let activeCoordinate: CLLocationCoordinate2D
     let isSessionRunning: Bool
     let pendingCoordinate: CLLocationCoordinate2D?
+    let deviceCoordinate: CLLocationCoordinate2D?
     let mapStyle: MapDisplayStyle
     @Binding var cameraTarget: CLLocationCoordinate2D?
     let onTapCoordinate: (CLLocationCoordinate2D) -> Void
@@ -1249,6 +1279,21 @@ private struct InteractiveMKMapView: UIViewRepresentable {
             context.coordinator.pendingAnnotation = nil
         }
 
+        if let coordinate = deviceCoordinate {
+            if let annotation = context.coordinator.deviceAnnotation {
+                annotation.coordinate = coordinate
+            } else {
+                let annotation = TaggedAnnotation(kind: .device)
+                annotation.coordinate = coordinate
+                annotation.title = "我的位置"
+                uiView.addAnnotation(annotation)
+                context.coordinator.deviceAnnotation = annotation
+            }
+        } else if let annotation = context.coordinator.deviceAnnotation {
+            uiView.removeAnnotation(annotation)
+            context.coordinator.deviceAnnotation = nil
+        }
+
         if let target = cameraTarget {
             let region = MKCoordinateRegion(
                 center: target,
@@ -1272,7 +1317,7 @@ private struct InteractiveMKMapView: UIViewRepresentable {
     }
 
     final class TaggedAnnotation: MKPointAnnotation {
-        enum Kind { case active, pending }
+        enum Kind { case active, pending, device }
         let kind: Kind
         init(kind: Kind) {
             self.kind = kind
@@ -1286,6 +1331,7 @@ private struct InteractiveMKMapView: UIViewRepresentable {
         var isSessionRunning = false
         var activeAnnotation: TaggedAnnotation?
         var pendingAnnotation: TaggedAnnotation?
+        var deviceAnnotation: TaggedAnnotation?
 
         init(
             onTapCoordinate: @escaping (CLLocationCoordinate2D) -> Void,
@@ -1311,6 +1357,22 @@ private struct InteractiveMKMapView: UIViewRepresentable {
 
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
             guard let tagged = annotation as? TaggedAnnotation else { return nil }
+            if tagged.kind == .device {
+                let id = "reloc.device"
+                if let view = mapView.dequeueReusableAnnotationView(withIdentifier: id) {
+                    view.annotation = annotation
+                    return view
+                }
+                let view = MKAnnotationView(annotation: annotation, reuseIdentifier: id)
+                let dot = DeviceLocationDotView()
+                view.frame.size = dot.bounds.size
+                view.addSubview(dot)
+                view.displayPriority = .required
+                view.zPriority = .max
+                view.isAccessibilityElement = true
+                view.accessibilityLabel = tagged.title
+                return view
+            }
             let id = tagged.kind == .active ? "reloc.active" : "reloc.pending"
             let view = (mapView.dequeueReusableAnnotationView(withIdentifier: id) as? MKMarkerAnnotationView)
                 ?? MKMarkerAnnotationView(annotation: annotation, reuseIdentifier: id)

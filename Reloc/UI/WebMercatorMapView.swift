@@ -10,6 +10,7 @@ struct WebMercatorMapView: UIViewRepresentable {
     let activeCoordinate: CLLocationCoordinate2D
     let isSessionRunning: Bool
     let pendingCoordinate: CLLocationCoordinate2D?
+    let deviceCoordinate: CLLocationCoordinate2D?
     let mapSource: MapSource
     @Binding var cameraTarget: CLLocationCoordinate2D?
     let onTapCoordinate: (CLLocationCoordinate2D) -> Void
@@ -21,7 +22,7 @@ struct WebMercatorMapView: UIViewRepresentable {
         view.onRegionChange = onRegionChange
         view.mapSource = mapSource
         view.setCenter(activeCoordinate, zoom: 15.0, animated: false)
-        view.updatePins(active: activeCoordinate, isRunning: isSessionRunning, pending: pendingCoordinate)
+        view.updatePins(active: activeCoordinate, isRunning: isSessionRunning, pending: pendingCoordinate, device: deviceCoordinate)
         return view
     }
 
@@ -31,7 +32,7 @@ struct WebMercatorMapView: UIViewRepresentable {
         if uiView.mapSource != mapSource {
             uiView.mapSource = mapSource
         }
-        uiView.updatePins(active: activeCoordinate, isRunning: isSessionRunning, pending: pendingCoordinate)
+        uiView.updatePins(active: activeCoordinate, isRunning: isSessionRunning, pending: pendingCoordinate, device: deviceCoordinate)
 
         if let target = cameraTarget {
             let desiredZoom = max(uiView.currentZoom, 14.5)
@@ -102,9 +103,11 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
     private let pinContainer = UIView()
     private let activePin = MapPinView(kind: .active)
     private let pendingPin = MapPinView(kind: .pending)
+    private let deviceDot = DeviceLocationDotView()
 
     private var activeCoord = CLLocationCoordinate2D(latitude: 37.334606, longitude: -122.009102)
     private var pendingCoord: CLLocationCoordinate2D?
+    private var deviceCoord: CLLocationCoordinate2D?
 
     private var tileViews: [TileKey: UIImageView] = [:]
     private var inFlightTasks: [TileKey: URLSessionDataTask] = [:]
@@ -175,6 +178,10 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
         pinContainer.addSubview(activePin)
         pendingPin.isHidden = true
         pinContainer.addSubview(pendingPin)
+        deviceDot.isHidden = true
+        deviceDot.isAccessibilityElement = true
+        deviceDot.accessibilityLabel = "我的位置"
+        pinContainer.addSubview(deviceDot)
 
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         pan.delegate = self
@@ -263,11 +270,18 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
         startDisplayLink()
     }
 
-    func updatePins(active: CLLocationCoordinate2D, isRunning: Bool, pending: CLLocationCoordinate2D?) {
+    func updatePins(
+        active: CLLocationCoordinate2D,
+        isRunning: Bool,
+        pending: CLLocationCoordinate2D?,
+        device: CLLocationCoordinate2D?
+    ) {
         activeCoord = active
         pendingCoord = pending
+        deviceCoord = device
         activePin.setRunning(isRunning)
         pendingPin.isHidden = (pending == nil)
+        deviceDot.isHidden = (device == nil)
         layoutPins()
     }
 
@@ -516,6 +530,10 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
             let pendingPt = screenPoint(for: WebMercatorProjection.toNormalized(pending))
             pendingPin.center = CGPoint(x: pendingPt.x, y: pendingPt.y - pendingPin.bounds.height / 2.0)
         }
+
+        if let device = deviceCoord {
+            deviceDot.center = screenPoint(for: WebMercatorProjection.toNormalized(device))
+        }
     }
 
     private func applyParentPreviewIfAvailable(to imgView: UIImageView, for key: TileKey) {
@@ -595,6 +613,25 @@ final class WebMercatorCanvasView: UIView, UIGestureRecognizerDelegate {
 }
 
 // MARK: - Pin Marker View
+
+final class DeviceLocationDotView: UIView {
+    init(diameter: CGFloat = 20) {
+        super.init(frame: CGRect(x: 0, y: 0, width: diameter, height: diameter))
+        isUserInteractionEnabled = false
+        backgroundColor = .systemBlue
+        layer.cornerRadius = diameter / 2
+        layer.borderWidth = 2.5
+        layer.borderColor = UIColor.white.cgColor
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.35
+        layer.shadowRadius = 3
+        layer.shadowOffset = CGSize(width: 0, height: 1)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
 
 private final class MapPinView: UIView {
     enum Kind { case active, pending }

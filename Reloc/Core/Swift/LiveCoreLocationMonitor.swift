@@ -21,6 +21,7 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
     @Published public private(set) var accuracyAuthorization: CLAccuracyAuthorization = .fullAccuracy
 
     private let manager = CLLocationManager()
+    private var oneShotCompletion: ((LiveLocationTelemetry?) -> Void)?
 
     public var isReducedAccuracy: Bool {
         (authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse)
@@ -77,13 +78,25 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
         }
     }
 
-    public func requestOneShot() {
-        authorizationStatus = manager.authorizationStatus
+    public func requestOneShot(completion: ((LiveLocationTelemetry?) -> Void)? = nil) {
+        let status = manager.authorizationStatus
+        authorizationStatus = status
         accuracyAuthorization = manager.accuracyAuthorization
-        if manager.authorizationStatus == .notDetermined {
+        oneShotCompletion = completion
+        switch status {
+        case .notDetermined:
             manager.requestWhenInUseAuthorization()
+        case .authorizedAlways, .authorizedWhenInUse:
+            manager.requestLocation()
+        default:
+            finishOneShot(with: nil)
         }
-        manager.requestLocation()
+    }
+
+    private func finishOneShot(with fix: LiveLocationTelemetry?) {
+        let completion = oneShotCompletion
+        oneShotCompletion = nil
+        completion?(fix)
     }
 
     public func stop() {
@@ -95,10 +108,20 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
         let status = manager.authorizationStatus
         let accuracy = manager.accuracyAuthorization
         Task { @MainActor in
+            let wasWaitingForAuthorization = self.authorizationStatus == .notDetermined && self.oneShotCompletion != nil
             self.authorizationStatus = status
             self.accuracyAuthorization = accuracy
-            if self.isMonitoring, status == .authorizedAlways || status == .authorizedWhenInUse {
-                self.manager.startUpdatingLocation()
+            switch status {
+            case .authorizedAlways, .authorizedWhenInUse:
+                if self.isMonitoring {
+                    self.manager.startUpdatingLocation()
+                } else if wasWaitingForAuthorization {
+                    self.manager.requestLocation()
+                }
+            case .denied, .restricted:
+                self.finishOneShot(with: nil)
+            default:
+                break
             }
         }
     }
@@ -116,10 +139,13 @@ public final class LiveCoreLocationMonitor: NSObject, ObservableObject, CLLocati
         )
         Task { @MainActor in
             self.latest = snap
+            self.finishOneShot(with: snap)
         }
     }
 
     public nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        // Ignore transient CoreLocation failures.
+        Task { @MainActor in
+            self.finishOneShot(with: nil)
+        }
     }
 }
